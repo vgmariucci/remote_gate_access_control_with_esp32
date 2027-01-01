@@ -22,6 +22,7 @@
 #include "gate_guard.h"
 #include "keypad.h"
 #include "lock_driver.h"
+#include "log_client.h"
 #include "mbedtls/sha256.h"
 #include "net_link.h"
 #include "oled_screens.h"
@@ -63,6 +64,11 @@ static ui_ctx_t s_ui;
 static gate_ctrl_t s_gate;
 static SemaphoreHandle_t s_mutex;
 static uint32_t s_boot_count;
+
+/* The lockout deadline the trail last saw. Seeded from EEPROM at boot,
+ * so a lockout restored across a power cut is not recorded again as if
+ * it had just started. */
+static int64_t s_lockout_seen;
 static volatile uint32_t s_border_until_ms;
 static i2c_master_bus_handle_t s_bus;
 static sync_ctx_t s_sync;
@@ -100,6 +106,16 @@ static ui_now_t now_pair(void)
     return n;
 }
 
+static int64_t app_now_epoch(void)
+{
+    return now_pair().epoch;
+}
+
+static bool app_clock_trusted(void)
+{
+    return s_access.clock_trusted;
+}
+
 static void hash_code(const char *code, uint8_t out[AC_HASH_LEN], void *user)
 {
     (void)user;
@@ -133,6 +149,22 @@ static void handle(const gate_out_t *o)
          * this layer, so it cannot end up in a log. */
         ESP_LOGI(TAG, "attempt: result=%d id=%s", (int)o->result,
                  o->result == AC_GRANTED ? o->matched_id : "-");
+
+        /* The trail gets the same two facts the log line does and no
+         * more: a result and a backend id. A denial against an unknown
+         * hash has nothing to attribute, and never will have. */
+        log_client_record(o->result == AC_GRANTED ? LOG_EV_GRANTED : LOG_EV_DENIED,
+                          (uint8_t)o->result, o->result == AC_GRANTED ? o->matched_id : NULL);
+
+        /* The attempt that arms the lockout is itself an ordinary
+         * denial, so the lockout gets a record of its own: "the keypad
+         * closed itself at 01:46" is the line someone reading the trail
+         * is actually looking for. Keyed on the deadline changing, so a
+         * denial during a lockout does not record it a second time. */
+        if (s_access.lockout_until != 0 && s_access.lockout_until != s_lockout_seen) {
+            log_client_record(LOG_EV_LOCKOUT, 0, NULL);
+        }
+        s_lockout_seen = s_access.lockout_until;
     }
     if (o->open_lock && !lock_driver_open()) {
         ESP_LOGW(TAG, "grant ignored: lock pulse or cooldown in flight");
@@ -212,6 +244,7 @@ static void boot_persist(i2c_master_bus_handle_t bus)
     pr_state_t p;
     if (persist_load(&p)) {
         ac_restore_attempts(&s_access, p.attempts, (int64_t)p.lockout_until);
+        s_lockout_seen = s_access.lockout_until;
         s_boot_count = p.boot_count + 1;
         ESP_LOGI(TAG, "restored %u failed attempts, boot #%u", (unsigned)p.attempts,
                  (unsigned)s_boot_count);
@@ -243,6 +276,18 @@ static const char *reset_reason_text(void)
         return "deep sleep";
     case ESP_RST_EXT:
         return "external reset";
+    case ESP_RST_USB:
+        return "USB peripheral";
+    case ESP_RST_JTAG:
+        return "JTAG";
+    case ESP_RST_SDIO:
+        return "SDIO";
+    case ESP_RST_EFUSE:
+        return "efuse error";
+    case ESP_RST_PWR_GLITCH:
+        return "power glitch";
+    case ESP_RST_CPU_LOCKUP:
+        return "CPU lockup";
     default:
         return "unknown";
     }
@@ -256,8 +301,9 @@ static void apply_log_policy(void)
 {
     static const char *const OURS[] = {
         /* log-allowlist:begin */
-        "app", "guard", "lock", "keypad", "rtc",     "persist",  "oled",      "led",
-        "net", "sync",  "tg",   "prov",   "prov.ap", "prov.dns", "prov.http", "prov.nvs",
+        "app",  "guard",   "lock",     "keypad",    "rtc",      "persist",
+        "oled", "led",     "net",      "sync",      "tg",       "trail",
+        "prov", "prov.ap", "prov.dns", "prov.http", "prov.nvs",
         /* log-allowlist:end */
     };
     for (size_t i = 0; i < sizeof(OURS) / sizeof(OURS[0]); i++) {
@@ -378,6 +424,24 @@ void app_main(void)
         tg_client_start(&s_access);
     }
 
+    const log_client_config_t log_cfg = {
+        .url = GATE_LOG_URL,
+        .gate_id = SYNC_GATE_ID,
+        .delivery_key = SYNC_DELIVERY_KEY,
+        .online = net_link_sta_connected,
+        .now_ms = now_ms,
+        .now_epoch = app_now_epoch,
+        .clock_trusted = app_clock_trusted,
+    };
+    if (log_client_init(&log_cfg) == ESP_OK) {
+        /* The first record of every boot. The reset reason is the one
+         * fact a gate on a wall cannot tell you any other way, and it
+         * matters more now that ESP_TASK_WDT_PANIC means a hang
+         * actually reboots. */
+        log_client_record(LOG_EV_BOOT, (uint8_t)esp_reset_reason(), NULL);
+        log_client_start();
+    }
+
     dev_console_start();
 
     status_led_init(PIN_STATUS_LED); /* not fatal if it fails */
@@ -420,9 +484,17 @@ void app_main(void)
             if (n > 0) {
                 ESP_LOGI(TAG, "portal closed: %d dev code(s) revoked", n);
             }
+            /* Every open gets a close, whether or not it left codes
+             * behind; otherwise the trail shows a portal that never
+             * shut. */
+            log_client_record(LOG_EV_SESSION_CLOSE, 0, NULL);
             break;
         }
         case WIFI_PROV_EVT_OPENED:
+            /* The one way in that is not a code, so exactly the thing
+             * an audit trail should carry. */
+            log_client_record(LOG_EV_SESSION_OPEN, 0, NULL);
+            break;
         case WIFI_PROV_EVT_NONE:
         default:
             break;
