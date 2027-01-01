@@ -43,6 +43,31 @@ static bool s_time_synced;
 static char s_ip[16] = "-";
 
 static net_retry_t s_retry;
+static esp_err_t s_last_refusal = ESP_OK; /* log a refusal once, not per tick */
+
+static uint32_t clock_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+/* Every station connect goes through here, so net_retry always knows
+ * whether one is in flight. Whether the driver took it is in the return
+ * value, and it is the only honest source: a connect refused because
+ * another is under way is not an attempt, and must not cost backoff. */
+static void sta_connect(void)
+{
+    esp_err_t err = esp_wifi_connect();
+    if (err == ESP_OK) {
+        s_last_refusal = ESP_OK;
+        net_retry_started(&s_retry, clock_ms());
+        return;
+    }
+    net_retry_refused(&s_retry, clock_ms());
+    if (err != s_last_refusal) {
+        s_last_refusal = err;
+        ESP_LOGW(TAG, "connect refused (%s); not counted as an attempt", esp_err_to_name(err));
+    }
+}
 
 /* ------------------------------------------------------------ modes */
 
@@ -102,31 +127,36 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
     switch (id) {
     case WIFI_EVENT_STA_START:
         if (s_want_join) {
-            esp_wifi_connect();
+            sta_connect();
         }
         break;
 
+    case WIFI_EVENT_STA_CONNECTED:
+        /* Joined, but not online: that takes an address, and the
+         * retry logic gives it a deadline. */
+        net_retry_associated(&s_retry, clock_ms());
+        ESP_LOGI(TAG, "station associated; waiting for an address");
+        break;
+
     case WIFI_EVENT_STA_DISCONNECTED: {
-        bool was_connected = s_sta_connected;
         s_sta_connected = false;
         snprintf(s_ip, sizeof(s_ip), "-");
         xEventGroupSetBits(s_events, BIT_STA_FAIL);
 
+        /* Always told, so the in-flight state is right whenever the
+         * station is wanted again. */
+        net_retry_lost_t lost = net_retry_lost(&s_retry, clock_ms());
         if (!s_want_join) {
             break; /* we asked for this */
         }
-        if (was_connected) {
+        if (lost == NET_RETRY_LOST_LINK) {
             /* A link that was up and dropped: the router rebooted, or
              * we moved out of range. Retry at once rather than
              * inheriting an old backoff. */
             ESP_LOGW(TAG, "station disconnected");
-            net_retry_disconnected(&s_retry, (uint32_t)(esp_timer_get_time() / 1000));
-        } else {
-            net_retry_failed(&s_retry, (uint32_t)(esp_timer_get_time() / 1000));
-            if (net_retry_should_log(&s_retry)) {
-                ESP_LOGW(TAG, "station connect failed; next try in %u ms",
-                         (unsigned)net_retry_delay_ms(&s_retry));
-            }
+        } else if (lost == NET_RETRY_LOST_ATTEMPT && net_retry_should_log(&s_retry)) {
+            ESP_LOGW(TAG, "station connect failed; next try in %u ms",
+                     (unsigned)net_retry_delay_ms(&s_retry));
         }
         break;
     }
@@ -292,7 +322,7 @@ esp_err_t net_link_sta_start(void)
          * driver log an error at the loser of that race, so leave it
          * to the event unless the driver is up already. */
         if (was_started) {
-            esp_wifi_connect();
+            sta_connect();
         }
     }
     memset(&creds, 0, sizeof(creds));
@@ -309,6 +339,8 @@ void net_link_sta_stop(void)
     s_sta_connected = false;
     esp_wifi_disconnect();
     apply_mode();
+    /* Whatever was in flight is gone; the next start begins afresh. */
+    net_retry_init(&s_retry, clock_ms());
 }
 
 void net_link_tick(uint32_t now_ms)
@@ -316,11 +348,28 @@ void net_link_tick(uint32_t now_ms)
     if (!s_want_join || s_sta_connected) {
         return;
     }
-    if (net_retry_due(&s_retry, now_ms)) {
-        /* Pushed forward before the attempt, so a connect that hangs
-         * does not produce a retry storm when it finally fails. */
-        net_retry_failed(&s_retry, now_ms);
-        esp_wifi_connect();
+    bool was_associated = s_retry.associated;
+    switch (net_retry_tick(&s_retry, now_ms)) {
+    case NET_RETRY_CONNECT:
+        sta_connect();
+        break;
+    case NET_RETRY_LET_GO: {
+        /* Stuck: associated with no address, or a connect that never
+         * resolved. The driver will not connect again until it lets
+         * go, and no disconnect event is coming on its own. */
+        ESP_LOGW(TAG, "%s after %u s; letting go, next try in %u ms",
+                 was_associated ? "associated but no address" : "connect made no progress",
+                 (unsigned)(NET_RETRY_STALL_MS / 1000),
+                 (unsigned)net_retry_delay_ms(&s_retry));
+        esp_err_t err = esp_wifi_disconnect();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "disconnect failed: %s", esp_err_to_name(err));
+        }
+        break;
+    }
+    case NET_RETRY_WAIT:
+    default:
+        break;
     }
 }
 
@@ -457,6 +506,10 @@ esp_err_t net_link_try_credentials(const char *ssid, const char *psk, uint32_t t
     err = sta_configure(ssid, psk);
     if (err == ESP_OK) {
         err = esp_wifi_connect();
+        if (err == ESP_OK) {
+            /* In flight, so the retry loop does not connect over it. */
+            net_retry_started(&s_retry, clock_ms());
+        }
     }
 
     EventBits_t bits = 0;
@@ -477,7 +530,7 @@ esp_err_t net_link_try_credentials(const char *ssid, const char *psk, uint32_t t
     s_want_join = had_join;
     apply_mode();
     if (had_join) {
-        esp_wifi_connect();
+        sta_connect();
     }
     memset(&previous, 0, sizeof(previous));
 
