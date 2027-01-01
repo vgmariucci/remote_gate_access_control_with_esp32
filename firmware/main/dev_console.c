@@ -24,6 +24,7 @@
  */
 #include "dev_console.h"
 
+#include "log_client.h"
 #include "sdkconfig.h"
 
 #if !CONFIG_GATE_DEV_CONSOLE
@@ -504,6 +505,28 @@ static int cmd_sync(int argc, char **argv)
     return 0;
 }
 
+static int cmd_log(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "now") == 0) {
+        log_client_flush();
+        printf("asked the courier to go\n");
+        return 0;
+    }
+
+    log_client_status_t s;
+    log_client_status(&s);
+    printf("held     : %u of %d slot(s)\n", (unsigned)s.held, LOG_SLOTS);
+    printf("seq      : oldest %u, newest %u\n", (unsigned)s.oldest_seq,
+           (unsigned)s.newest_seq);
+    printf("acked    : %u\n", (unsigned)s.last_acked);
+    printf("unsent   : %u (counted up to one batch)\n", (unsigned)s.unacked);
+    printf("dropped  : %u (gone for good)\n", (unsigned)s.dropped);
+    printf("upload   : %s%s%s\n", s.last_upload_ok ? "ok" : "not yet ok",
+           s.last_error[0] ? " - " : "", s.last_error);
+    printf("usage: log now\n");
+    return 0;
+}
+
 static int cmd_tg(int argc, char **argv)
 {
     (void)argc;
@@ -541,6 +564,7 @@ void dev_console_start(void)
          .help = "sync now: fetch the code set immediately",
          .func = cmd_sync},
         {.command = "tg", .help = "calls telegram code sync", .func = cmd_tg},
+        {.command = "log", .help = "log [now]: the event trail", .func = cmd_log},
     };
     for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
         ESP_ERROR_CHECK(esp_console_cmd_register(&cmds[i]));
