@@ -51,7 +51,7 @@ jobs:
     container: espressif/idf:v5.4.4
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Trust the workspace
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Build and run the host suite
@@ -76,7 +76,7 @@ jobs:
       matrix:
         target: [esp32s3]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Trust the workspace
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Provide placeholder credentials
@@ -98,7 +98,7 @@ jobs:
             -DSDKCONFIG=sdkconfig.prod.generated build
           ! grep -q "CONFIG_GATE_DEV_CONSOLE=y" sdkconfig.prod.generated
       - name: Upload firmware artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: portao-firmware-${{ matrix.target }}
           path: |
